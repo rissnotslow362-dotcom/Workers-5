@@ -1,261 +1,100 @@
 
-name: Build Android APK
+name: Web to APK Builder
 
 on:
   workflow_dispatch:
     inputs:
       jobId:
-        description: Build job ID
+        description: Build Job ID
         required: true
         type: string
       userId:
-        description: Telegram user ID
+        description: Telegram User ID
         required: true
         type: string
       payload:
-        description: Build payload JSON
+        description: Website URL or ZIP file path
         required: true
         type: string
 
 permissions:
   contents: read
 
-concurrency:
-  group: android-build-${{ github.run_id }}
-  cancel-in-progress: false
-
 jobs:
   build:
-    name: Build Android APK
+    name: Build Website APK
     runs-on: ubuntu-latest
     timeout-minutes: 45
 
     steps:
-      - name: Checkout
+      - name: Checkout Repository
         uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
 
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: '21'
 
-      - name: Setup Flutter
-        uses: subosito/flutter-action@v2
-        with:
-          channel: stable
-          cache: true
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v4
 
-      - name: Parse Build Payload
-        id: payload
-        shell: bash
-        env:
-          BUILD_PAYLOAD: ${{ inputs.payload }}
+      - name: Accept Android Licenses
         run: |
-          set -euo pipefail
+          yes | sdkmanager --licenses || true
 
-          python3 - <<'PY'
-          import json
-          import os
-          from urllib.parse import urlparse
-
-          payload = json.loads(os.environ["BUILD_PAYLOAD"])
-
-          if isinstance(payload, str):
-              payload = json.loads(payload)
-
-          if not isinstance(payload, dict):
-              raise SystemExit("Payload must be a JSON object")
-
-          url = (
-              payload.get("url")
-              or payload.get("web_url")
-              or payload.get("webUrl")
-          )
-
-          app_name = payload.get("appName") or "My Android App"
-          app_name = str(app_name).replace("\n", " ").replace("\r", " ").strip()
-
-          if not url:
-              raise SystemExit("URL is missing from payload")
-
-          url = str(url).strip()
-          parsed = urlparse(url)
-
-          if parsed.scheme not in ("http", "https") or not parsed.netloc:
-              raise SystemExit("Invalid website URL")
-
-          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
-              f.write(f"url={url}\n")
-              f.write(f"app_name={app_name}\n")
-
-          print("Payload successfully parsed")
-          print("Website:", url)
-          print("App name:", app_name)
-          PY
-
-      - name: Create Flutter Project
+      - name: Prepare Web Project
         run: |
-          set -euo pipefail
+          mkdir -p www
+          cat > www/index.html <<'EOF'
+          <!DOCTYPE html>
+          <html>
+          <head>
+            <meta charset="UTF-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <title>Web APK</title>
+          </head>
+          <body>
+            <h2>Website APK</h2>
+            <p>Website project is ready.</p>
+          </body>
+          </html>
+          EOF
 
-          flutter create \
-            --platforms=android \
-            --org com.worker \
-            --project-name worker_app \
-            worker_app
-
-      - name: Configure WebView
-        working-directory: worker_app
+      - name: Setup Capacitor
         run: |
-          set -euo pipefail
+          npm init -y
+          npm install @capacitor/core @capacitor/android
+          npm install -D @capacitor/cli
 
-          flutter pub add webview_flutter
-
-          python3 - <<'PY'
-          from pathlib import Path
-
-          manifest = Path("android/app/src/main/AndroidManifest.xml")
-          content = manifest.read_text()
-
-          permission = (
-              '<uses-permission '
-              'android:name="android.permission.INTERNET"/>'
-          )
-
-          if "android.permission.INTERNET" not in content:
-              content = content.replace(
-                  "<application",
-                  permission + "\n    <application",
-                  1
-              )
-
-          manifest.write_text(content)
-          PY
-
-      - name: Configure Application
-        working-directory: worker_app
-        env:
-          APP_NAME: ${{ steps.payload.outputs.app_name }}
-        run: |
-          set -euo pipefail
-
-          python3 - <<'PY'
-          import os
-          import html
-          from pathlib import Path
-
-          manifest = Path("android/app/src/main/AndroidManifest.xml")
-          content = manifest.read_text()
-          name = html.escape(os.environ["APP_NAME"], quote=True)
-
-          content = content.replace(
-              'android:label="worker_app"',
-              f'android:label="{name}"'
-          )
-
-          manifest.write_text(content)
-          PY
-
-      - name: Create WebView Application
-        working-directory: worker_app
-        run: |
-          set -euo pipefail
-
-          cat > lib/main.dart <<'DART'
-          import 'package:flutter/material.dart';
-          import 'package:webview_flutter/webview_flutter.dart';
-
-          const websiteUrl = String.fromEnvironment('WEBSITE_URL');
-
-          void main() {
-            WidgetsFlutterBinding.ensureInitialized();
-            runApp(const MyApp());
+          cat > capacitor.config.json <<'EOF'
+          {
+            "appId": "com.rissnotslow.webapk",
+            "appName": "RissNotSlow WebAPK",
+            "webDir": "www"
           }
+          EOF
 
-          class MyApp extends StatelessWidget {
-            const MyApp({super.key});
-
-            @override
-            Widget build(BuildContext context) {
-              return MaterialApp(
-                debugShowCheckedModeBanner: false,
-                theme: ThemeData(
-                  colorSchemeSeed: Colors.blue,
-                  useMaterial3: true,
-                ),
-                home: const HomePage(),
-              );
-            }
-          }
-
-          class HomePage extends StatefulWidget {
-            const HomePage({super.key});
-
-            @override
-            State<HomePage> createState() => _HomePageState();
-          }
-
-          class _HomePageState extends State<HomePage> {
-            late final WebViewController controller;
-
-            @override
-            void initState() {
-              super.initState();
-
-              controller = WebViewController()
-                ..setJavaScriptMode(JavaScriptMode.unrestricted)
-                ..setNavigationDelegate(
-                  NavigationDelegate(
-                    onWebResourceError: (error) {
-                      debugPrint(error.description);
-                    },
-                  ),
-                )
-                ..loadRequest(Uri.parse(websiteUrl));
-            }
-
-            @override
-            Widget build(BuildContext context) {
-              return Scaffold(
-                body: SafeArea(
-                  child: WebViewWidget(
-                    controller: controller,
-                  ),
-                ),
-              );
-            }
-          }
-          DART
-
-      - name: Get Dependencies
-        working-directory: worker_app
+      - name: Create Android Project
         run: |
-          set -euo pipefail
-          flutter pub get
+          npx cap add android
+          npx cap sync android
 
-      - name: Build Release APK
-        working-directory: worker_app
-        env:
-          WEBSITE_URL: ${{ steps.payload.outputs.url }}
+      - name: Build APK
+        working-directory: android
         run: |
-          set -euo pipefail
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon --stacktrace
 
-          flutter build apk \
-            --release \
-            --dart-define="WEBSITE_URL=$WEBSITE_URL"
-
-      - name: Upload APK Artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: apk-${{ inputs.jobId }}
-          path: worker_app/build/app/outputs/flutter-apk/app-release.apk
+          name: WebAPK-${{ inputs.jobId }}
+          path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
           retention-days: 7
-
-      - name: Build Summary
-        if: always()
-        run: |
-          echo "## Android APK Build" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Job ID: ${{ inputs.jobId }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- User ID: ${{ inputs.userId }}" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Status: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
